@@ -1,0 +1,187 @@
+name: package-account
+
+# For a NEW macOS installation only. Every run generates a fresh Data UUID.
+# Keep the encrypted backup. Reuse its original data.dbr for future updates.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-account-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+    steps:
+      - name: Check account and archive settings
+        env:
+          UNIXNU_LAB_USER: ${{ secrets.UNIXNU_LAB_USER }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.SHENG_ACCOUNT_PASSWORD }}
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          name = os.environ['UNIXNU_LAB_USER']
+          password = os.environ['UNIXNU_LAB_PASSWORD']
+          archive = os.environ['ARTIFACT_PASSWORD']
+          if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]{0,31}', name) or name.lower() in ('root','daemon','nobody'):
+              raise SystemExit('Missing or invalid UNIXNU_LAB_USER. Use a macOS short name.')
+          if not password or password == 'password':
+              raise SystemExit('Set SHENG_ACCOUNT_PASSWORD to a unique, non-default password.')
+          if not archive or archive == password:
+              raise SystemExit('Set ARTIFACT_PASSWORD to a separate strong passphrase.')
+          PY
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 57c106525f340cb869d4f6f98501bc7a1fcbc054
+          path: device
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+          path: NativeMetal
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          # Fail fast, naming the tool, before building.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Build a fresh macOS seed and matching 12 GB boot image
+        working-directory: device
+        env:
+          UNIXNU_LAB_USER: ${{ secrets.UNIXNU_LAB_USER }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.SHENG_ACCOUNT_PASSWORD }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID || '00000001' }}
+          UNIXNU_DATA_GIB: '210'
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$UNIXNU_UNIQUE_CHIP_ID" =~ ^[0-9a-fA-F]{8}$ ]] || exit 1
+          if [ -e "$GITHUB_WORKSPACE/$WORK_DIR/runtime/data.dbr" ]; then
+            echo "::error::Unexpected saved Data seed. Stopping before build."
+            exit 1
+          fi
+          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native \
+            --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+
+      - name: Check and encrypt the installation files
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          bundle="$RUNNER_TEMP/sheng-account"
+          mkdir -p "$bundle/seed"
+          cd "$WORK_DIR"
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          path = pathlib.Path
+          seed = hashlib.sha256(path('runtime/data.dbr').read_bytes()).hexdigest()
+          manifest = json.loads(path('package.manifest.json').read_text())
+          if seed != manifest['runtime']['inputs']['data_ramdisk']:
+              raise SystemExit('Data seed differs from the package manifest')
+          if seed == '34a7aeb69d7bbaf7fbdd1c27dea25e7730582ec4163e0def517a826deb18341a':
+              raise SystemExit('The previous installation seed was reused')
+          PY
+          cp boot/boot-12gb.img package.manifest.json "$bundle/"
+          cp runtime/data.dbr runtime/inputs.json "$bundle/seed/"
+          cd "$bundle"
+          shasum -a 256 boot-12gb.img package.manifest.json seed/data.dbr seed/inputs.json > SHA256SUMS.txt
+          cd "$GITHUB_WORKSPACE"
+          printf '%s\0' "$ARTIFACT_PASSWORD" | hdiutil create -srcfolder "$bundle" \
+            -volname ShengAccount -fs HFS+ -format UDZO -encryption AES-256 -stdinpass sheng-account.dmg
+          printf '%s\0' "$ARTIFACT_PASSWORD" | hdiutil verify -stdinpass sheng-account.dmg
+
+      - name: Upload encrypted image only
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-account-12gb
+          path: sheng-account.dmg
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
